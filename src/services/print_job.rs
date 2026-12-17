@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::{CString, c_char, c_int, c_long};
 use std::io::Write;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -640,21 +641,73 @@ async fn recover_in_flight_jobs(config: &Config, ctx: &JobContext) {
     }
 }
 
+/// `cups_job_t` from `<cups/cups.h>`.
+// ponytail: c_long stands in for time_t, true on the 64-bit Linux release targets only.
+#[repr(C)]
+struct CupsJob {
+    id: c_int,
+    dest: *const c_char,
+    title: *const c_char,
+    user: *const c_char,
+    format: *const c_char,
+    state: c_int,
+    size: c_int,
+    priority: c_int,
+    completed_time: c_long,
+    creation_time: c_long,
+    processing_time: c_long,
+}
+
+#[link(name = "cups")]
+unsafe extern "C" {
+    fn cupsGetJobs(
+        jobs: *mut *mut CupsJob,
+        name: *const c_char,
+        myjobs: c_int,
+        whichjobs: c_int,
+    ) -> c_int;
+    fn cupsFreeJobs(num_jobs: c_int, jobs: *mut CupsJob);
+}
+
+const CUPS_WHICHJOBS_ALL: c_int = -1;
+
+/// `ipp_jstate_t` mapped the way the printers crate maps it.
+fn job_state_from_ipp(state: c_int) -> PrinterJobState {
+    match state {
+        3 => PrinterJobState::PENDING,
+        4 | 6 => PrinterJobState::PAUSED,
+        5 => PrinterJobState::PROCESSING,
+        7 | 8 => PrinterJobState::CANCELLED,
+        9 => PrinterJobState::COMPLETED,
+        _ => PrinterJobState::UNKNOWN,
+    }
+}
+
 /// Query CUPS once for the states of the given job ids on one printer.
+///
+/// Calls libcups directly because the printers crate never frees the job list
+/// `cupsGetJobs` returns, which leaks the whole job history on every poll.
 fn query_cups_states(printer_name: &str, wanted: &[u64]) -> HashMap<u64, PrinterJobState> {
     let mut states = HashMap::new();
-    let Some(printer) = get_printer_by_name(printer_name) else {
+    let Ok(name) = CString::new(printer_name) else {
         return states;
     };
 
-    for cups_job in printer
-        .get_active_jobs()
-        .into_iter()
-        .chain(printer.get_job_history())
-    {
-        if wanted.contains(&cups_job.id) {
-            states.insert(cups_job.id, cups_job.state);
+    let mut jobs = std::ptr::null_mut();
+    // SAFETY: cupsGetJobs fills `jobs` with `count` entries owned by us until
+    // cupsFreeJobs, which is called before the slice goes out of scope.
+    unsafe {
+        let count = cupsGetJobs(&mut jobs, name.as_ptr(), 0, CUPS_WHICHJOBS_ALL);
+        if count <= 0 || jobs.is_null() {
+            return states;
         }
+        for job in std::slice::from_raw_parts(jobs, count as usize) {
+            let id = job.id as u64;
+            if wanted.contains(&id) {
+                states.insert(id, job_state_from_ipp(job.state));
+            }
+        }
+        cupsFreeJobs(count, jobs);
     }
     states
 }
@@ -916,6 +969,19 @@ mod tests {
             .await
             .expect("job 2 must not wait for a failed job 1")
             .unwrap();
+    }
+
+    #[test]
+    fn ipp_job_states_map_to_bridge_status() {
+        let status = |s| PrintJobStatus::from(job_state_from_ipp(s));
+        assert_eq!(status(3), PrintJobStatus::Queued);
+        assert_eq!(status(4), PrintJobStatus::Queued);
+        assert_eq!(status(5), PrintJobStatus::Processing);
+        assert_eq!(status(6), PrintJobStatus::Queued);
+        assert_eq!(status(7), PrintJobStatus::Cancelled);
+        assert_eq!(status(8), PrintJobStatus::Cancelled);
+        assert_eq!(status(9), PrintJobStatus::Completed);
+        assert_eq!(status(0), PrintJobStatus::Failed);
     }
 
     #[test]
