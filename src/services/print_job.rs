@@ -13,7 +13,7 @@ use tokio::time;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, trace, warn};
 
-use crate::error::SpoolerResult;
+use crate::error::{SpoolerError, SpoolerResult};
 use crate::models::{Config, PrintJob, PrintJobResponse, PrintJobStatus, Printer};
 use crate::services::printer::PrinterCache;
 use crate::utils::config::read_config;
@@ -194,11 +194,7 @@ async fn update_print_job_status(
     if !response.status().is_success() {
         let status_code = response.status();
         let error_text = response.text().await.unwrap_or_default();
-        return Err(format!(
-            "Failed to update print job status: {} - {}",
-            status_code, error_text
-        )
-        .into());
+        return Err(SpoolerError::Status(status_code, error_text));
     }
 
     Ok(())
@@ -328,19 +324,25 @@ fn cups_job_properties<'a>(size: &'a str, copies: &'a str) -> Vec<(&'a str, &'a 
     properties
 }
 
+/// CUPS queue name for a print job: the synced printer, then the name the API
+/// sent, then the system default.
+fn resolve_queue_name(job: &PrintJob, cache: &PrinterCache) -> Option<String> {
+    let printer = job.printer.as_ref();
+
+    printer
+        .map(|p| p.id)
+        .or(job.printer_id)
+        .and_then(|id| resolve_printer_system_name(id, cache))
+        .or_else(|| printer.map(|p| p.name.clone()))
+        .or_else(default_printer_system_name)
+}
+
 fn submit_to_cups(
     job: &PrintJob,
-    printer_id: Option<u32>,
-    printer_name: Option<String>,
     temp_path: &str,
     cache: &PrinterCache,
 ) -> Result<(u64, String), String> {
-    let resolved = printer_id
-        .and_then(|id| resolve_printer_system_name(id, cache))
-        .or(printer_name)
-        .or_else(default_printer_system_name);
-
-    let Some(name) = resolved else {
+    let Some(name) = resolve_queue_name(job, cache) else {
         return Err("No printers available".to_string());
     };
 
@@ -401,15 +403,12 @@ async fn submit_print_job(job: &PrintJob, config: &Config, ctx: &JobContext) -> 
     ctx.submit_order.wait_turn(job.id).await;
 
     let cups_job = job.clone();
-    let printer_id = job.printer.as_ref().map(|p| p.id).or(job.printer_id);
-    let printer_name = job.printer.as_ref().map(|p| p.name.clone());
     let cache = ctx.printer_cache.clone();
 
-    let submitted = tokio::task::spawn_blocking(move || {
-        submit_to_cups(&cups_job, printer_id, printer_name, &temp_path, &cache)
-    })
-    .await
-    .map_err(|e| format!("CUPS task failed: {}", e))?;
+    let submitted =
+        tokio::task::spawn_blocking(move || submit_to_cups(&cups_job, &temp_path, &cache))
+            .await
+            .map_err(|e| format!("CUPS task failed: {}", e))?;
 
     let (cups_job_id, system_name) = match submitted {
         Ok(result) => result,
@@ -606,23 +605,20 @@ async fn recover_in_flight_jobs(config: &Config, ctx: &JobContext) {
         }
     };
 
-    let default_name = tokio::task::spawn_blocking(default_printer_system_name)
-        .await
-        .ok()
-        .flatten();
+    let cache = ctx.printer_cache.clone();
+    let queues = tokio::task::spawn_blocking(move || {
+        jobs.into_iter()
+            .filter(PrintJob::is_in_flight)
+            .filter_map(|job| resolve_queue_name(&job, &cache).map(|queue| (job, queue)))
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
 
     let mut recovered = 0usize;
     let mut tracker = lock(&ctx.in_flight_jobs);
-    for job in jobs.iter().filter(|j| j.is_in_flight()) {
+    for (job, printer_name) in queues {
         let Some(cups_id) = job.cups_job_id else {
-            continue;
-        };
-        let printer_name = job
-            .printer
-            .as_ref()
-            .map(|p| p.name.clone())
-            .or_else(|| default_name.clone());
-        let Some(printer_name) = printer_name else {
             continue;
         };
 
@@ -631,7 +627,7 @@ async fn recover_in_flight_jobs(config: &Config, ctx: &JobContext) {
             cups_job_id: cups_id,
             printer_name,
             submitted_at: Instant::now(),
-            last_status: job.status.clone().unwrap_or(PrintJobStatus::Queued),
+            last_status: job.status.unwrap_or(PrintJobStatus::Queued),
         });
         recovered += 1;
     }
@@ -713,7 +709,8 @@ fn query_cups_states(printer_name: &str, wanted: &[u64]) -> HashMap<u64, Printer
 }
 
 /// Push a status change for one in-flight job to the API and update/remove it
-/// in the tracker.
+/// in the tracker. If the API could not take the update, the tracker stays
+/// untouched, so the next status check sends it again.
 async fn apply_status_change(
     job: &InFlightJob,
     new_status: PrintJobStatus,
@@ -732,12 +729,19 @@ async fn apply_status_change(
     .await
     {
         Ok(_) => info!(job_id = job.api_job_id, status = %new_status, "Status updated in API"),
-        Err(e) => error!(
-            job_id = job.api_job_id,
-            status = %new_status,
-            error = %e,
-            "Failed to update status in API"
-        ),
+        Err(e) => {
+            let retry = !e.is_rejected();
+            error!(
+                job_id = job.api_job_id,
+                status = %new_status,
+                retry,
+                error = %e,
+                "Failed to update status in API"
+            );
+            if retry {
+                return;
+            }
+        }
     }
 
     let mut tracker = lock(&ctx.in_flight_jobs);
@@ -901,6 +905,108 @@ mod tests {
             submitted_at: Instant::now(),
             last_status: PrintJobStatus::Queued,
         }
+    }
+
+    /// Answer every request with the given HTTP status, one after the other.
+    async fn context_with_api(statuses: Vec<&'static str>) -> (Config, JobContext) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = Config {
+            flux_url: format!("http://{}", listener.local_addr().unwrap()),
+            ..Config::default()
+        };
+        tokio::spawn(async move {
+            for status in statuses {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _ = stream.read(&mut [0u8; 4096]).await.unwrap();
+                let response =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        let ctx = JobContext {
+            http_client: Client::new(),
+            in_flight_jobs: new_in_flight_jobs(),
+            printer_cache: PrinterCache::default(),
+            submit_order: SubmitOrder::default(),
+        };
+        lock(&ctx.in_flight_jobs).track_if_new(in_flight(1));
+        (config, ctx)
+    }
+
+    /// A rate limited final status must be sent again on the next check.
+    #[tokio::test]
+    async fn final_status_is_retried_until_the_api_accepts_it() {
+        let (config, ctx) = context_with_api(vec!["429 Too Many Requests", "200 OK"]).await;
+        let job = in_flight(1);
+
+        apply_status_change(&job, PrintJobStatus::Completed, None, &config, &ctx).await;
+        {
+            let tracker = lock(&ctx.in_flight_jobs);
+            assert_eq!(tracker.jobs.len(), 1, "job must stay tracked");
+            assert_eq!(tracker.jobs[0].last_status, PrintJobStatus::Queued);
+        }
+
+        apply_status_change(&job, PrintJobStatus::Completed, None, &config, &ctx).await;
+        assert!(lock(&ctx.in_flight_jobs).jobs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn job_unknown_to_the_api_is_not_retried() {
+        let (config, ctx) = context_with_api(vec!["404 Not Found"]).await;
+
+        apply_status_change(
+            &in_flight(1),
+            PrintJobStatus::Completed,
+            None,
+            &config,
+            &ctx,
+        )
+        .await;
+        assert!(lock(&ctx.in_flight_jobs).jobs.is_empty());
+    }
+
+    /// CUPS knows the queue name only, the API printer name is a display name.
+    #[test]
+    fn queue_name_prefers_system_name_over_display_name() {
+        let printer = Printer::from(&crate::models::api::ApiPrinter {
+            id: Some(7),
+            name: "Label Printer (10.0.0.1)".to_string(),
+            system_name: Some("Label_Printer".to_string()),
+            uri: None,
+            spooler_name: "spooler".to_string(),
+            location: None,
+            make_and_model: None,
+            media_sizes: Vec::new(),
+            is_active: None,
+            is_visible: None,
+        });
+        let cache = PrinterCache::default();
+        crate::utils::sync::write(&cache).insert(printer.system_name.clone(), printer);
+
+        let job: PrintJob = serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "media_id": 1,
+            "printer_id": 7,
+            "quantity": 1,
+            "size": "",
+            "is_completed": false,
+            "created_at": "",
+            "updated_at": "",
+            "printer": {
+                "id": 7,
+                "name": "Label Printer (10.0.0.1)",
+                "spooler_name": "spooler",
+                "is_active": true,
+            },
+        }))
+        .unwrap();
+        assert_eq!(
+            resolve_queue_name(&job, &cache).as_deref(),
+            Some("Label_Printer")
+        );
     }
 
     #[test]
