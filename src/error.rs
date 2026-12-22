@@ -1,10 +1,14 @@
 use std::fmt;
 
+use reqwest::StatusCode;
+
 /// Custom error type for the print spooler application
 #[derive(Debug)]
 pub enum SpoolerError {
     /// HTTP/API communication errors
     Api(String),
+    /// Unsuccessful HTTP status with the response body
+    Status(StatusCode, String),
     /// Network/request errors
     Network(reqwest::Error),
     /// JSON serialization/deserialization errors
@@ -17,10 +21,21 @@ impl fmt::Display for SpoolerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SpoolerError::Api(msg) => write!(f, "API error: {}", msg),
+            SpoolerError::Status(status, body) => write!(f, "API error: {} - {}", status, body),
             SpoolerError::Network(e) => write!(f, "Network error: {}", e),
             SpoolerError::Json(e) => write!(f, "JSON error: {}", e),
             SpoolerError::Io(e) => write!(f, "I/O error: {}", e),
         }
+    }
+}
+
+impl SpoolerError {
+    /// Whether the API refused the request for good, so sending it again is pointless.
+    pub fn is_rejected(&self) -> bool {
+        matches!(
+            self,
+            SpoolerError::Status(StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY, _)
+        )
     }
 }
 
